@@ -1,8 +1,14 @@
-import { contextBridge } from 'electron'
+import { contextBridge, ipcRenderer } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
 
 // Custom APIs for renderer
-const api = {}
+const api = {
+  lama: {
+    getStatus: () => ipcRenderer.invoke('lama:get-status'),
+    selectModelDir: () => ipcRenderer.invoke('lama:select-model-dir'),
+    runInpaint: (payload) => ipcRenderer.invoke('lama:run-inpaint', payload)
+  }
+}
 
 // Use `contextBridge` APIs to expose Electron APIs to
 // renderer only if context isolation is enabled, otherwise

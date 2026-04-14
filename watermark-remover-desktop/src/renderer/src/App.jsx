@@ -1,33 +1,16 @@
-import Versions from './components/Versions'
-import electronLogo from './assets/electron.svg'
+import WatermarkRemover from '../../components/WatermarkRemover'
 
 function App() {
-  const ipcHandle = () => window.electron.ipcRenderer.send('ping')
-
   return (
-    <>
-      <img alt="logo" className="logo" src={electronLogo} />
-      <div className="creator">Powered by electron-vite</div>
-      <div className="text">
-        Build an Electron app with <span className="react">React</span>
-      </div>
-      <p className="tip">
-        Please try pressing <code>F12</code> to open the devTool
-      </p>
-      <div className="actions">
-        <div className="action">
-          <a href="https://electron-vite.org/" target="_blank" rel="noreferrer">
-            Documentation
-          </a>
+    <main className="app-shell">
+      <div className="app-frame">
+        <div className="app-header">
+          <h1 className="app-title">Watermark Remover</h1>
+          <p className="app-subtitle">Upload an image, draw the region to remove, and preview the result.</p>
         </div>
-        <div className="action">
-          <a target="_blank" rel="noreferrer" onClick={ipcHandle}>
-            Send IPC
-          </a>
-        </div>
+        <WatermarkRemover />
       </div>
-      <Versions></Versions>
-    </>
+    </main>
   )
 }
 

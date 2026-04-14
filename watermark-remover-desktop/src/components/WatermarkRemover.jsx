@@ -6,6 +6,15 @@ const SLOWDOWN_PROGRESS = 60
 const TARGET_PROGRESS_AT_EXPECTED_TIME = 90
 const FAST_FINISH_STEP_MS = 35
 
+const t = (_key, options = {}) => {
+  const template = options.defaultValue ?? ''
+
+  return template.replace(/\{\{(\w+)\}\}/g, (_, key) => {
+    const value = options[key]
+    return value === undefined || value === null ? '' : String(value)
+  })
+}
+
 const cardStyle = {
   background: '#ffffff',
   border: '1px solid #d9e2ec',
@@ -32,6 +41,14 @@ const normalizeRect = (start, end) => {
   const height = Math.max(1, Math.abs(end.y - start.y))
   return { x, y, width, height }
 }
+
+const blobToDataUrl = (blob) =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error('Unable to read image data.'))
+    reader.onload = () => resolve(reader.result)
+    reader.readAsDataURL(blob)
+  })
 
 const sampleBorderAverage = (ctx, x, y, width, height, canvasWidth, canvasHeight) => {
   const pixels = [];
@@ -216,7 +233,6 @@ const getSimulatedProgress = (elapsedMs) => {
 };
 
 const WatermarkRemover = () => {
-  const { t } = useTranslation();
   const [imageSrc, setImageSrc] = useState('');
   const [imageFile, setImageFile] = useState(null);
   const [selection, setSelection] = useState(null);
@@ -224,7 +240,7 @@ const WatermarkRemover = () => {
   const [dragCurrent, setDragCurrent] = useState(null);
   const [outputSrc, setOutputSrc] = useState('');
   const imageRef = useRef(null);
-  const containerRef = useRef(null);
+  const imageStageRef = useRef(null);
   const processingStartedAtRef = useRef(null);
 
   const activeSelection = useMemo(() => {
@@ -237,6 +253,16 @@ const WatermarkRemover = () => {
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState(0);
   const [elapsedMs, setElapsedMs] = useState(null);
+  const [lamaStatus, setLamaStatus] = useState({ configured: false, modelDir: '' });
+  const [isLoadingLamaStatus, setIsLoadingLamaStatus] = useState(true);
+  const [isSelectingModelDir, setIsSelectingModelDir] = useState(false);
+
+  const selectionSummary = activeSelection
+    ? `${Math.round(activeSelection.width)} x ${Math.round(activeSelection.height)} px`
+    : 'No region selected yet';
+  const imageSummary = imageFile
+    ? `${imageFile.name} • ${(imageFile.size / 1024 / 1024).toFixed(2)} MB`
+    : 'No image loaded';
 
   const animateProgressToComplete = async () => {
     setProgress((current) => {
@@ -287,6 +313,79 @@ const WatermarkRemover = () => {
     return () => window.clearInterval(timerId);
   }, [isProcessing]);
 
+  useEffect(() => {
+    let cancelled = false;
+
+    const loadLamaStatus = async () => {
+      if (!window.api?.lama?.getStatus) {
+        if (!cancelled) {
+          setLamaStatus({ configured: false, modelDir: '' });
+          setIsLoadingLamaStatus(false);
+        }
+        return;
+      }
+
+      try {
+        const status = await window.api.lama.getStatus();
+        if (!cancelled) {
+          setLamaStatus({
+            configured: Boolean(status?.configured),
+            modelDir: status?.modelDir || '',
+          });
+        }
+      } catch (error) {
+        console.error('Failed to load LaMa status:', error);
+      } finally {
+        if (!cancelled) {
+          setIsLoadingLamaStatus(false);
+        }
+      }
+    };
+
+    loadLamaStatus();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!dragStart) return undefined;
+
+    const handleWindowMouseMove = (event) => {
+      const point = getRelativePoint(event);
+      if (point) {
+        setDragCurrent(point);
+      }
+    };
+
+    const handleWindowMouseUp = (event) => {
+      const point = getRelativePoint(event);
+      if (point) {
+        setDragCurrent(point);
+      }
+
+      setSelection((currentSelection) => {
+        const finalPoint = point || dragCurrent;
+        if (!dragStart || !finalPoint) {
+          return currentSelection;
+        }
+        return normalizeRect(dragStart, finalPoint);
+      });
+
+      setDragStart(null);
+      setDragCurrent(null);
+    };
+
+    window.addEventListener('mousemove', handleWindowMouseMove);
+    window.addEventListener('mouseup', handleWindowMouseUp);
+
+    return () => {
+      window.removeEventListener('mousemove', handleWindowMouseMove);
+      window.removeEventListener('mouseup', handleWindowMouseUp);
+    };
+  }, [dragCurrent, dragStart]);
+
   const createMaskBlob = (image, selection) => {
     return new Promise((resolve, reject) => {
       const naturalWidth = image.naturalWidth;
@@ -306,7 +405,7 @@ const WatermarkRemover = () => {
       const sHeight = Math.max(1, Math.min(naturalHeight - sy, Math.round(selection.height * scaleY)));
 
       const maskCanvas = document.createElement('canvas');
-      maskCanvas.width = naturalWidth;
+      maskCanvas.width = naturalWisdth;
       maskCanvas.height = naturalHeight;
       const ctx = maskCanvas.getContext('2d');
       if (!ctx) {
@@ -348,6 +447,23 @@ const WatermarkRemover = () => {
         else reject(new Error('Unable to create source blob'));
       }, 'image/png');
     });
+  };
+
+  const createLamaPayload = async (selection, image) => {
+    const [maskBlob, sourceBlob] = await Promise.all([
+      createMaskBlob(image, selection),
+      createSourceBlob(image),
+    ]);
+
+    const [maskDataUrl, imageDataUrl] = await Promise.all([
+      blobToDataUrl(maskBlob),
+      blobToDataUrl(sourceBlob),
+    ]);
+
+    return {
+      imageDataUrl,
+      maskDataUrl,
+    };
   };
 
   // Local LaMa inference can take longer on first load or on CPU-only setups.
@@ -411,20 +527,34 @@ const WatermarkRemover = () => {
     setElapsedMs(null);
     setOutputSrc('');
 
-    const baseUrl = getApiBaseUrl();
     let remoteError = null;
     let nextOutputSrc = '';
     let nextElapsedMs = null;
 
     try {
-      if (baseUrl) {
+      if (lamaStatus.configured && window.api?.lama?.runInpaint) {
         try {
-          const result = await fetchInpaintResult(activeSelection, imageRef.current);
+          const payload = await createLamaPayload(activeSelection, imageRef.current);
+          const result = await window.api.lama.runInpaint(payload);
           nextElapsedMs = Date.now() - processingStartedAtRef.current;
-          nextOutputSrc = result;
+          nextOutputSrc = result?.dataUrl || '';
         } catch (error) {
           remoteError = error;
-          console.warn('Remote inpainting failed, falling back to local algorithm:', error);
+          console.warn('Local LaMa inpainting failed, falling back to other methods:', error);
+        }
+      }
+
+      if (!nextOutputSrc) {
+        const baseUrl = getApiBaseUrl();
+        if (baseUrl) {
+          try {
+            const result = await fetchInpaintResult(activeSelection, imageRef.current);
+            nextElapsedMs = Date.now() - processingStartedAtRef.current;
+            nextOutputSrc = result;
+          } catch (error) {
+            remoteError = error;
+            console.warn('Remote inpainting failed, falling back to local algorithm:', error);
+          }
         }
       }
 
@@ -433,7 +563,7 @@ const WatermarkRemover = () => {
         if (localResult) {
           if (remoteError) {
             alert(
-              'Remote inpainting failed or timed out. The tool is using local watermark removal instead.'
+              `AI inpainting failed: ${remoteError?.message || remoteError}\n\nThe tool is using the local fallback removal instead.`
             );
           }
           nextElapsedMs = Date.now() - processingStartedAtRef.current;
@@ -458,6 +588,27 @@ const WatermarkRemover = () => {
     }
   };
 
+  const handleSelectModelDir = async () => {
+    if (!window.api?.lama?.selectModelDir) return;
+
+    setIsSelectingModelDir(true);
+
+    try {
+      const result = await window.api.lama.selectModelDir();
+      if (result?.canceled) return;
+
+      setLamaStatus({
+        configured: Boolean(result?.configured),
+        modelDir: result?.modelDir || '',
+      });
+    } catch (error) {
+      console.error('Failed to select LaMa model directory:', error);
+      alert('Unable to save the LaMa model directory. Please try again.');
+    } finally {
+      setIsSelectingModelDir(false);
+    }
+  };
+
   const handleFileChange = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -478,9 +629,8 @@ const WatermarkRemover = () => {
   };
 
   const getRelativePoint = (event) => {
-    const target = imageRef.current || containerRef.current;
-    const rect = target?.getBoundingClientRect();
-    if (!rect) return null;
+    const rect = imageRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
     const x = clamp(event.clientX - rect.left, 0, rect.width);
     const y = clamp(event.clientY - rect.top, 0, rect.height);
     return { x, y };
@@ -534,134 +684,197 @@ const WatermarkRemover = () => {
   };
 
   return (
-    <div className="flex flex-col gap-4 text-slate-800">
-      <div className="flex flex-col gap-3">
-        <label className="text-sm font-semibold">{t('tools.watermarkRemover.upload', { defaultValue: 'Upload image' })}</label>
-        <input
-          type="file"
-          accept="image/*"
-          onChange={handleFileChange}
-          className="rounded-md border border-slate-300 px-3 py-2 bg-white"
-        />
-      </div>
-
-      <div className="flex flex-col gap-3">
-        <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 text-center">
-          <p className="text-sm text-slate-600 leading-6">
-            {t('tools.watermarkRemover.hint', {
-              defaultValue: 'Drag on the image to select the watermark area, then click Remove Watermark.',
-            })}
-          </p>
-        </div>
-
-        <div className="rounded-2xl border border-slate-200 bg-slate-100 overflow-hidden">
-          {!imageSrc && (
-            <div className="flex w-full min-h-[260px] items-center justify-center text-slate-500 px-4">
-              {t('tools.watermarkRemover.noImage', { defaultValue: 'Select an image to begin' })}
+    <div className="wm-tool">
+      <div className="wm-layout">
+        <div className="wm-column">
+          <section className="wm-card">
+            <div className="wm-card__header">
+              <div>
+                <h3 className="wm-card__title">Local model</h3>
+                <p className="wm-card__copy">Choose the LaMa model folder once. The rest of the editor stays simple.</p>
+              </div>
+              <span className={`wm-badge ${lamaStatus.configured ? 'wm-badge--ok' : 'wm-badge--warn'}`}>
+                {isLoadingLamaStatus
+                  ? 'Checking...'
+                  : lamaStatus.configured
+                    ? 'Configured'
+                    : 'Needs setup'}
+              </span>
             </div>
-          )}
 
-          {imageSrc && (
-            <div
-              ref={containerRef}
-              className="relative inline-block"
-              onMouseDown={handleMouseDown}
-              onMouseMove={handleMouseMove}
-              onMouseUp={handleMouseUp}
-              onMouseLeave={handleMouseUp}
-              style={{ cursor: 'crosshair' }}
-            >
-              <img
-                ref={imageRef}
-                src={imageSrc}
-                alt="Uploaded"
-                className="block max-w-full max-h-[520px] object-contain"
-                draggable={false}
-                crossOrigin="anonymous"
-              />
+            <div className="wm-path-box">
+              {lamaStatus.modelDir || 'No local model folder selected yet.'}
+            </div>
 
-              {activeSelection && (
+            <div className="wm-card__actions">
+              <button
+                type="button"
+                onClick={handleSelectModelDir}
+                disabled={isSelectingModelDir}
+                className="wm-button wm-button--secondary"
+              >
+                {isSelectingModelDir ? 'Opening folder picker...' : 'Choose Model Folder'}
+              </button>
+            </div>
+          </section>
+
+          <section className="wm-card">
+            <div className="wm-card__header">
+              <div>
+                <h3 className="wm-card__title">{t('tools.watermarkRemover.upload', { defaultValue: 'Upload image' })}</h3>
+                <p className="wm-card__copy">{imageSummary}</p>
+              </div>
+            </div>
+
+            <input
+              type="file"
+              accept="image/*"
+              onChange={handleFileChange}
+              className="wm-file-input"
+            />
+          </section>
+
+          <section className="wm-card">
+            <div className="wm-card__header">
+              <div>
+                <h3 className="wm-card__title">Mask editor</h3>
+                <p className="wm-card__copy">
+                  Drag directly on the image. The selection now clamps to the real image edges, including corners.
+                </p>
+              </div>
+              <span className="wm-badge wm-badge--info">{selectionSummary}</span>
+            </div>
+
+            <div className="wm-canvas-shell">
+              {!imageSrc && (
+                <div className="wm-empty-state">
+                  <div className="wm-empty-state__icon" />
+                  <p className="wm-empty-state__title">
+                    {t('tools.watermarkRemover.noImage', { defaultValue: 'Select an image to begin' })}
+                  </p>
+                  <p className="wm-empty-state__copy">
+                    Load a source image first. Once it appears here, drag directly on it to mark the watermark area.
+                  </p>
+                </div>
+              )}
+
+              {imageSrc && (
                 <div
-                  className="pointer-events-none absolute border-2 border-blue-400/90 bg-blue-400/20"
-                  style={{
-                    left: activeSelection.x,
-                    top: activeSelection.y,
-                    width: activeSelection.width,
-                    height: activeSelection.height,
-                  }}
-                />
+                  ref={imageStageRef}
+                  className="wm-image-stage"
+                  onMouseDown={handleMouseDown}
+                  onMouseMove={handleMouseMove}
+                  onMouseUp={handleMouseUp}
+                  onMouseLeave={handleMouseUp}
+                  style={{ cursor: 'crosshair' }}
+                >
+                  <img
+                    ref={imageRef}
+                    src={imageSrc}
+                    alt="Uploaded"
+                    className="wm-image"
+                    draggable={false}
+                    crossOrigin="anonymous"
+                  />
+
+                  {activeSelection && (
+                    <div
+                      className="wm-selection-box"
+                      style={{
+                        left: activeSelection.x,
+                        top: activeSelection.y,
+                        width: activeSelection.width,
+                        height: activeSelection.height,
+                      }}
+                    >
+                      <span className="wm-selection-handle" />
+                    </div>
+                  )}
+                </div>
               )}
             </div>
-          )}
+            <div className="wm-action-row">
+              <button
+                type="button"
+                onClick={handleRemove}
+                disabled={!imageSrc || !activeSelection || isProcessing}
+                className="wm-button wm-button--primary"
+              >
+                {isProcessing
+                  ? t('tools.watermarkRemover.processing', { defaultValue: 'Processing...' })
+                  : t('tools.watermarkRemover.remove', { defaultValue: 'Remove Watermark' })}
+              </button>
+              <button
+                type="button"
+                onClick={clearSelection}
+                disabled={!imageSrc || isProcessing}
+                className="wm-button wm-button--secondary"
+              >
+                {t('tools.watermarkRemover.reset', { defaultValue: 'Reset Selection' })}
+              </button>
+            </div>
+          </section>
         </div>
-      </div>
 
-      <div className="flex flex-wrap gap-3">
-        <button
-          type="button"
-          onClick={handleRemove}
-          disabled={!imageSrc || !activeSelection || isProcessing}
-          className="rounded-full bg-slate-800 px-4 py-2 text-white disabled:bg-slate-400"
-        >
-          {isProcessing
-            ? t('tools.watermarkRemover.processing', { defaultValue: 'Processing…' })
-            : t('tools.watermarkRemover.remove', { defaultValue: 'Remove Watermark' })}
-        </button>
-        <button
-          type="button"
-          onClick={clearSelection}
-          disabled={!imageSrc || isProcessing}
-          className="rounded-full border border-slate-300 px-4 py-2 text-slate-700 bg-white disabled:text-slate-400"
-        >
-          {t('tools.watermarkRemover.reset', { defaultValue: 'Reset Selection' })}
-        </button>
-        <button
-          type="button"
-          onClick={downloadImage}
-          disabled={!outputSrc}
-          className="rounded-full bg-emerald-600 px-4 py-2 text-white disabled:bg-slate-400"
-        >
-          {t('tools.watermarkRemover.download', { defaultValue: 'Download Result' })}
-        </button>
-      </div>
+        <div className="wm-column wm-column--side">
+          <section className="wm-card">
+            <div className="wm-card__header">
+              <div>
+                <h3 className="wm-card__title">{t('tools.watermarkRemover.preview', { defaultValue: 'Result Preview' })}</h3>
+                <p className="wm-card__copy">Processed output appears here for inspection and export.</p>
+              </div>
+              {elapsedMs !== null && (
+                <span className="wm-badge wm-badge--ok">
+                  {t('tools.watermarkRemover.elapsedTime', {
+                    defaultValue: 'Completed in {{seconds}}s',
+                    seconds: (elapsedMs / 1000).toFixed(1),
+                  })}
+                </span>
+              )}
+            </div>
 
-      {isProcessing && (
-        <div className="rounded-2xl border border-slate-200 bg-white p-4">
-          <div className="mb-2 flex items-center justify-between gap-3 text-sm text-slate-600">
-            <span>
-              {t('tools.watermarkRemover.progressLabel', {
-                defaultValue: 'Removing watermark, please wait…',
-              })}
-            </span>
-            <span className="font-semibold text-slate-800">{progress}%</span>
-          </div>
-          <div className="h-2 overflow-hidden rounded-full bg-slate-200">
-            <div
-              className="h-full rounded-full bg-slate-800 transition-[width] duration-300 ease-out"
-              style={{ width: `${progress}%` }}
-            />
-          </div>
-        </div>
-      )}
-
-      {outputSrc && (
-        <div className="rounded-2xl border border-slate-200 bg-white p-4">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-slate-700">
-              {t('tools.watermarkRemover.preview', { defaultValue: 'Result Preview' })}
-            </h3>
-            {elapsedMs !== null && (
-              <p className="text-sm text-emerald-700">
-                {t('tools.watermarkRemover.elapsedTime', {
-                  defaultValue: 'Completed in {{seconds}}s',
-                  seconds: (elapsedMs / 1000).toFixed(1),
-                })}
-              </p>
+            {isProcessing && (
+              <div className="wm-progress-card">
+                <div className="wm-progress-card__row">
+                  <span>
+                    {t('tools.watermarkRemover.progressLabel', {
+                      defaultValue: 'Removing watermark, please wait...',
+                    })}
+                  </span>
+                  <strong>{progress}%</strong>
+                </div>
+                <div className="wm-progress-track">
+                  <div className="wm-progress-bar" style={{ width: `${progress}%` }} />
+                </div>
+              </div>
             )}
-          </div>
-          <img src={outputSrc} alt="Watermark removed result" className="w-full h-auto rounded-xl border border-slate-200" />
+
+            <div className="wm-preview-shell">
+              {outputSrc ? (
+                <img src={outputSrc} alt="Watermark removed result" className="wm-preview-image" />
+              ) : (
+                <div className="wm-preview-placeholder">
+                  <p className="wm-empty-state__title">Result will appear here</p>
+                  <p className="wm-empty-state__copy">
+                    Upload an image, draw the watermark region, and run removal to generate a preview.
+                  </p>
+                </div>
+              )}
+            </div>
+
+            <div className="wm-action-row">
+              <button
+                type="button"
+                onClick={downloadImage}
+                disabled={!outputSrc}
+                className="wm-button wm-button--accent"
+              >
+                {t('tools.watermarkRemover.download', { defaultValue: 'Download Result' })}
+              </button>
+            </div>
+          </section>
         </div>
-      )}
+      </div>
     </div>
   );
 };
